@@ -1,0 +1,549 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Markdown preview plugin for GNOME Sushi (plugin-api-1), backed by md4c.
+ */
+
+import Adw from 'gi://Adw';
+import Gdk from 'gi://Gdk';
+import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import Gio from 'gi://Gio';
+import Gtk from 'gi://Gtk';
+
+import {Renderer} from 'resource:///org/gnome/NautilusPreviewer/plugin-api-1.js';
+
+Gio._promisify(Gio.File.prototype, 'load_contents_async', 'load_contents_finish');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_async', 'communicate_finish');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async', 'communicate_utf8_finish');
+Gio._promisify(Gtk.UriLauncher.prototype, 'launch', 'launch_finish');
+Gio._promisify(Gtk.FileLauncher.prototype, 'launch', 'launch_finish');
+
+function resolveRendererBin(configured) {
+    if (GLib.path_is_absolute(configured))
+        return configured;
+
+    const [scriptPath] = GLib.filename_from_uri(import.meta.url);
+    const sibling = GLib.build_filenamev([GLib.path_get_dirname(scriptPath), configured]);
+    if (GLib.file_test(sibling, GLib.FileTest.IS_EXECUTABLE))
+        return sibling;
+
+    try {
+        const target = GLib.file_read_link(scriptPath);
+        const resolved = GLib.canonicalize_filename(target, GLib.path_get_dirname(scriptPath));
+        return GLib.build_filenamev([GLib.path_get_dirname(resolved), configured]);
+    } catch {
+        return sibling;
+    }
+}
+
+const MD_RENDERER_BIN = resolveRendererBin('@MD_RENDERER_BIN@');
+
+let WebKit;
+try {
+    WebKit = (await import('gi://WebKit?version=6.0')).default;
+} catch {
+    /* WebKit 6.0 unavailable */
+}
+
+function _isAvailable() {
+    return WebKit !== undefined;
+}
+
+const escapeHtml = text => text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+
+const stripFragment = uri => {
+    const idx = uri.indexOf('#');
+    return idx === -1 ? uri : uri.slice(0, idx);
+};
+
+const toGLibError = error => {
+    if (error instanceof GLib.Error)
+        return error;
+    return new GLib.Error(
+        Gio.IOErrorEnum,
+        Gio.IOErrorEnum.FAILED,
+        String(error?.message ?? error)
+    );
+};
+
+const STYLESHEET = `
+:root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #1e1e1e;
+    --muted: #5e5c64;
+    --border: #dcdcdc;
+    --surface: #f6f5f4;
+    --code-bg: #f3f2f1;
+    --accent: #1c71d8;
+    --blockquote-border: #c0bfbc;
+}
+
+html[data-theme="dark"] {
+    --bg: #1e1e1e;
+    --fg: #f6f5f4;
+    --muted: #9a9996;
+    --border: #3d3846;
+    --surface: #2a2a2a;
+    --code-bg: #2d2d2d;
+    --accent: #78aeed;
+    --blockquote-border: #5e5c64;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, "Adwaita Sans", "Cantarell", -apple-system, sans-serif;
+    font-size: 15px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+}
+
+main.markdown-body {
+    max-width: 50rem;
+    margin: 0 auto;
+    padding: 2rem 2.25rem 3rem;
+    overflow-wrap: break-word;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    margin-top: 1.5em;
+    margin-bottom: 0.6em;
+    font-weight: 700;
+    line-height: 1.25;
+}
+
+h1 {
+    font-size: 1.9em;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid var(--border);
+}
+
+h2 {
+    font-size: 1.45em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--border);
+}
+
+h3 { font-size: 1.2em; }
+h4 { font-size: 1.05em; }
+h5, h6 { font-size: 0.95em; color: var(--muted); }
+
+main.markdown-body > :first-child {
+    margin-top: 0;
+}
+
+p, ul, ol, dl, blockquote, pre, table, details, hr {
+    margin-top: 0;
+    margin-bottom: 1em;
+}
+
+a {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+a:hover {
+    text-decoration: underline;
+}
+
+ul, ol {
+    padding-left: 1.8em;
+}
+
+li + li {
+    margin-top: 0.25em;
+}
+
+li.task-list-item {
+    list-style: none;
+    margin-left: -1.4em;
+}
+
+input.task-list-item-checkbox {
+    margin-right: 0.5em;
+    vertical-align: middle;
+}
+
+blockquote {
+    margin-left: 0;
+    margin-right: 0;
+    padding: 0.1em 1em;
+    color: var(--muted);
+    border-left: 0.25rem solid var(--blockquote-border);
+}
+
+blockquote > :last-child {
+    margin-bottom: 0;
+}
+
+code, pre, kbd {
+    font-family: "Adwaita Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+code {
+    font-size: 0.88em;
+    padding: 0.15em 0.35em;
+    border-radius: 5px;
+    background: var(--code-bg);
+}
+
+pre {
+    padding: 0.9rem 1rem;
+    overflow-x: auto;
+    border-radius: 8px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    line-height: 1.5;
+}
+
+pre code {
+    padding: 0;
+    background: transparent;
+    border-radius: 0;
+    font-size: 0.87em;
+}
+
+kbd {
+    display: inline-block;
+    padding: 0.15em 0.45em;
+    font-size: 0.82em;
+    line-height: 1.2;
+    border: 1px solid var(--border);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    background: var(--surface);
+}
+
+table {
+    display: block;
+    width: max-content;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+    border-spacing: 0;
+}
+
+th, td {
+    padding: 0.45rem 0.8rem;
+    border: 1px solid var(--border);
+}
+
+th {
+    font-weight: 600;
+    background: var(--surface);
+}
+
+tr:nth-child(2n) td {
+    background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+
+hr {
+    border: 0;
+    border-top: 1px solid var(--border);
+    margin: 1.5rem 0;
+}
+
+img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 6px;
+}
+
+details {
+    padding: 0.6rem 0.9rem;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+}
+
+summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+`;
+
+export const Klass = _isAvailable() ? class MarkdownRenderer extends Gtk.Box {
+    static {
+        GObject.registerClass({
+            Implements: [Renderer],
+        }, this);
+    }
+
+    constructor(file, _fileInfo, constructProperties = {}) {
+        super({
+            orientation: Gtk.Orientation.VERTICAL,
+            ...constructProperties,
+        });
+
+        this._subprocess = null;
+        this._bodyHtml = null;
+        this._title = file.get_basename() ?? 'Markdown';
+        this._baseUri = file.get_uri();
+
+        this._banner = new Adw.Banner({
+            title: 'Remote content is blocked to protect your privacy',
+            button_label: '_Show Remote Content',
+            revealed: false,
+        });
+        this._banner.connect('button-clicked', () => this._onShowRemoteContentClicked());
+        this.append(this._banner);
+
+        this._webView = new WebKit.WebView({
+            vexpand: true,
+            hexpand: true,
+        });
+        this.append(this._webView);
+
+        const settings = this._webView.get_settings();
+        settings.enable_javascript = false;
+        settings.enable_javascript_markup = false;
+        if (globalThis.pkg?.name?.endsWith('Devel'))
+            settings.enable_developer_extras = true;
+
+        this._webView.connect('create', this._onCreate.bind(this));
+        this._webView.connect('decide-policy', this._onDecidePolicy.bind(this));
+        this._webView.connect('context-menu', this._onContextMenu.bind(this));
+        this._webView.connect('load-failed', (_view, _loadEvent, _uri, error) => {
+            this.markFailed(error);
+        });
+
+        this._webContext = this._webView.get_context();
+        this._userMessageHandlerId = this._webContext.connect(
+            'user-message-received',
+            this._onUserMessageReceived.bind(this)
+        );
+
+        this._styleManager = Adw.StyleManager.get_default();
+        this._styleHandlerId = this._styleManager.connect(
+            'notify::dark',
+            () => this._onThemeChanged()
+        );
+        this._applyBackgroundColor();
+
+        this.markInitialized();
+        this._renderFile(file);
+    }
+
+    _applyBackgroundColor() {
+        const rgba = new Gdk.RGBA();
+        rgba.parse(this._styleManager.dark ? '#1e1e1e' : '#ffffff');
+        this._webView.set_background_color(rgba);
+    }
+
+    _buildDocument() {
+        const theme = this._styleManager.dark ? 'dark' : 'light';
+        const safeTitle = escapeHtml(this._title);
+        return `<!DOCTYPE html>
+<html lang="en" data-theme="${theme}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data:; img-src 'self' file: data: http: https:; style-src 'unsafe-inline'; script-src 'none'; object-src 'none';">
+<title>${safeTitle}</title>
+<style>${STYLESHEET}</style>
+</head>
+<body>
+<main class="markdown-body">${this._bodyHtml}</main>
+</body>
+</html>`;
+    }
+
+    _loadRenderedHtml() {
+        if (this._bodyHtml === null)
+            return;
+        this._applyBackgroundColor();
+        this._webView.load_html(this._buildDocument(), this._baseUri);
+    }
+
+    _onThemeChanged() {
+        this._loadRenderedHtml();
+    }
+
+    async _renderFile(file) {
+        try {
+            const localPath = file.get_path();
+            let bodyHtml;
+
+            if (localPath !== null) {
+                const proc = Gio.Subprocess.new(
+                    [MD_RENDERER_BIN, localPath],
+                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+                );
+                this._subprocess = proc;
+                try {
+                    const [stdout, stderr] = await proc.communicate_utf8_async(null, this.cancellable);
+                    if (!proc.get_successful()) {
+                        throw new Error(
+                            (stderr && stderr.trim()) ||
+                            `sushi-md-html exited with status ${proc.get_exit_status()}`
+                        );
+                    }
+                    bodyHtml = stdout ?? '';
+                } finally {
+                    if (this._subprocess === proc)
+                        this._subprocess = null;
+                }
+            } else {
+                const [bytes] = await file.load_contents_async(this.cancellable);
+                const proc = Gio.Subprocess.new(
+                    [MD_RENDERER_BIN, '-'],
+                    Gio.SubprocessFlags.STDIN_PIPE |
+                    Gio.SubprocessFlags.STDOUT_PIPE |
+                    Gio.SubprocessFlags.STDERR_PIPE
+                );
+                this._subprocess = proc;
+                try {
+                    const [stdoutBytes, stderrBytes] = await proc.communicate_async(
+                        new GLib.Bytes(bytes),
+                        this.cancellable
+                    );
+                    const decoder = new TextDecoder('utf-8');
+                    if (!proc.get_successful()) {
+                        const stderr = stderrBytes ? decoder.decode(stderrBytes.toArray()) : '';
+                        throw new Error(
+                            stderr.trim() ||
+                            `sushi-md-html exited with status ${proc.get_exit_status()}`
+                        );
+                    }
+                    bodyHtml = stdoutBytes ? decoder.decode(stdoutBytes.toArray()) : '';
+                } finally {
+                    if (this._subprocess === proc)
+                        this._subprocess = null;
+                }
+            }
+
+            if (this.cancellable.is_cancelled())
+                return;
+
+            this._bodyHtml = bodyHtml;
+            this._loadRenderedHtml();
+            this.markReady();
+        } catch (error) {
+            if (error?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                return;
+            this.markFailed(toGLibError(error));
+        }
+    }
+
+    _onShowRemoteContentClicked() {
+        this._banner.set_revealed(false);
+        const message = WebKit.UserMessage.new('Sushi.EnableFetchRemoteResources', null);
+        this._webContext.send_message_to_all_extensions(message);
+        this._loadRenderedHtml();
+    }
+
+    _onUserMessageReceived(_webContext, message) {
+        if (message.get_name() === 'Sushi.PageHasRemoteResources') {
+            this._banner.set_revealed(true);
+            return true;
+        }
+        return false;
+    }
+
+    _onCreate(_webView, action) {
+        const request = action.get_request();
+        this._launchUri(request.get_uri());
+        return null;
+    }
+
+    _onDecidePolicy(_webView, decision, decisionType) {
+        if (decisionType === WebKit.PolicyDecisionType.NEW_WINDOW_ACTION) {
+            const uri = decision.get_navigation_action().get_request().get_uri();
+            this._launchUri(uri);
+            decision.ignore();
+            return true;
+        }
+
+        if (decisionType === WebKit.PolicyDecisionType.NAVIGATION_ACTION) {
+            const action = decision.get_navigation_action();
+            if (action.get_navigation_type() === WebKit.NavigationType.LINK_CLICKED) {
+                const uri = action.get_request().get_uri();
+                if (stripFragment(uri) === stripFragment(this._baseUri)) {
+                    decision.use();
+                    return true;
+                }
+                this._launchUri(uri);
+                decision.ignore();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    _onContextMenu(_webView, contextMenu) {
+        for (const item of contextMenu.get_items()) {
+            if (!isAllowedStockAction(item))
+                contextMenu.remove(item);
+        }
+        return false;
+    }
+
+    async _launchUri(uri) {
+        try {
+            const parent = this.get_root();
+            const scheme = GLib.Uri.parse_scheme(uri)?.toLowerCase();
+            if (scheme === 'file') {
+                const file = Gio.File.new_for_uri(uri);
+                await Gtk.FileLauncher.new(file).launch(parent, this.cancellable);
+            } else {
+                await Gtk.UriLauncher.new(uri).launch(parent, this.cancellable);
+            }
+        } catch (error) {
+            console.warn(`failed to launch URI '${uri}': ${error}`);
+        }
+    }
+
+    stop() {
+        if (this._subprocess) {
+            this._subprocess.force_exit();
+            this._subprocess = null;
+        }
+    }
+
+    cleanup() {
+        if (this._userMessageHandlerId) {
+            this._webContext.disconnect(this._userMessageHandlerId);
+            this._userMessageHandlerId = 0;
+        }
+        if (this._styleHandlerId) {
+            this._styleManager.disconnect(this._styleHandlerId);
+            this._styleHandlerId = 0;
+        }
+        this._bodyHtml = null;
+    }
+
+    get topBarStyle() {
+        return Adw.ToolbarStyle.RAISED_BORDER;
+    }
+} : undefined;
+
+export const contentTypes = _isAvailable() ? [
+    'text/markdown',
+    'text/x-markdown',
+] : [];
+
+const ALLOWED_STOCK_ACTIONS = _isAvailable() ? new Set([
+    WebKit.ContextMenuAction.NO_ACTION,
+    WebKit.ContextMenuAction.OPEN_LINK_IN_NEW_WINDOW,
+    WebKit.ContextMenuAction.COPY_LINK_TO_CLIPBOARD,
+    WebKit.ContextMenuAction.OPEN_IMAGE_IN_NEW_WINDOW,
+    WebKit.ContextMenuAction.COPY_IMAGE_TO_CLIPBOARD,
+    WebKit.ContextMenuAction.COPY_IMAGE_URL_TO_CLIPBOARD,
+    WebKit.ContextMenuAction.COPY,
+    WebKit.ContextMenuAction.SELECT_ALL,
+    WebKit.ContextMenuAction.INSPECT_ELEMENT,
+]) : new Set();
+
+const isAllowedStockAction = item => ALLOWED_STOCK_ACTIONS.has(item.get_stock_action());
